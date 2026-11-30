@@ -2,7 +2,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "check": "node --check worker.mjs && node --check server.mjs"
+    "check": "node --check worker.mjs && node --check server.mjs && node --check flow-data.mjs",
+    "test": "node --test --test-isolation=none"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

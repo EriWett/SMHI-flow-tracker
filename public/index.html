@@ -1041,6 +1041,8 @@
     };
 
     const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:4175" : "";
+    const MAX_FLOW_AGE_MS = 48 * 60 * 60 * 1000;
+    const OBSERVED_FLOW_SOURCE = "SMHI observed flow";
     const FAVORITES_KEY = "smhi-flow-tracker:favorites:v1";
     const FAVORITES_COOKIE_KEY = "smhi_flow_tracker_favorites_v1";
     const FAVORITES_DB_NAME = "smhi-flow-tracker";
@@ -1174,7 +1176,10 @@
     }
 
     function parseOptionalFlow(value) {
-      const trimmed = String(value || "").trim().replace(",", ".");
+      if (typeof value !== "string" && typeof value !== "number") {
+        return null;
+      }
+      const trimmed = String(value).trim().replace(",", ".");
       if (!trimmed) {
         return null;
       }
@@ -1184,71 +1189,121 @@
 
     function preferredRangeFor(subid) {
       const favorite = favoriteFor(subid);
-      if (!favorite) {
+      if (!favorite?.hasPreferredRange) {
         return null;
       }
-      if (!favorite.hasPreferredRange) {
-        return null;
-      }
-      const min = Number(favorite.preferredMin);
-      const max = Number(favorite.preferredMax);
-      const hasMin = Number.isFinite(min);
-      const hasMax = Number.isFinite(max);
-      if (!hasMin && !hasMax) {
-        return null;
-      }
-      return {
-        min: hasMin ? min : null,
-        max: hasMax ? max : null
-      };
+      return { min: favorite.preferredMin, max: favorite.preferredMax };
     }
 
-    function formatPreferredRange(range) {
-      if (!range) {
-        return "";
+    function formatPreferredRange({ min, max }) {
+      if (min !== null && max !== null) {
+        return `Preferred ${formatFlow(min)}–${formatFlow(max)} m3/s`;
       }
-      if (Number.isFinite(range.min) && Number.isFinite(range.max)) {
-        return `Preferred ${formatFlow(range.min)}-${formatFlow(range.max)} m3/s`;
+      if (min !== null) {
+        return `Preferred at or above ${formatFlow(min)} m3/s`;
       }
-      if (Number.isFinite(range.min)) {
-        return `Preferred above ${formatFlow(range.min)} m3/s`;
-      }
-      return `Preferred below ${formatFlow(range.max)} m3/s`;
+      return `Preferred at or below ${formatFlow(max)} m3/s`;
     }
 
-    function forecastTodayFor(station) {
-      const today = new Date();
+    function isFlowPoint(point) {
+      return Number.isFinite(point?.value) && Number.isFinite(point.time)
+        && Math.abs(point.time) <= 8.64e15;
+    }
+
+    function forecastTodayFor(station, now = Date.now()) {
+      const today = new Date(now);
       today.setHours(0, 0, 0, 0);
       const tomorrow = new Date(today);
       tomorrow.setDate(tomorrow.getDate() + 1);
-      return station.forecast.find((point) =>
-        point.time >= today.getTime() && point.time < tomorrow.getTime()
-      );
+      return (station.forecast ?? []).reduce((closest, point) => {
+        if (!isFlowPoint(point) || point.time < today.getTime() || point.time >= tomorrow.getTime()) {
+          return closest;
+        }
+        return !closest || Math.abs(point.time - now) < Math.abs(closest.time - now) ? point : closest;
+      }, null);
     }
 
-    function rangeValueForStation(station) {
-      const forecastToday = forecastTodayFor(station);
-      return forecastToday || station.latestObserved || station.latestModel || null;
-    }
-
-    function isInPreferredRange(station) {
-      const range = preferredRangeFor(station.subid);
-      const current = rangeValueForStation(station);
-      if (!range || !current || !Number.isFinite(current.value)) {
-        return false;
+    function rangeValueForStation(station, now) {
+      const observation = station.latestObserved;
+      const model = (station.modelHistory ?? []).reduce((latest, point) =>
+        isFlowPoint(point) && point.time <= now && (!latest || point.time > latest.time) ? point : latest, null);
+      const candidates = [
+        { point: observation, source: OBSERVED_FLOW_SOURCE },
+        { point: model, source: "Hydronu model history" }
+      ].filter(({ point }) => isFlowPoint(point) && point.time <= now);
+      const forecast = forecastTodayFor(station, now);
+      const freshObservation = candidates.find(({ point }) => point === observation && now - point.time <= MAX_FLOW_AGE_MS);
+      if (freshObservation) {
+        return { ...freshObservation, stale: false };
       }
-      const aboveMin = !Number.isFinite(range.min) || current.value >= range.min;
-      const belowMax = !Number.isFinite(range.max) || current.value <= range.max;
-      return aboveMin && belowMax;
+      if (forecast) {
+        return { point: forecast, source: "Hydronu forecast", stale: false };
+      }
+      const latest = candidates.sort((a, b) => b.point.time - a.point.time)[0];
+      return latest ? { ...latest, stale: now - latest.point.time > MAX_FLOW_AGE_MS } : null;
     }
 
-    function escapeHtml(value) {
-      return String(value)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
+    function preferredRangeStatus(station, range, now = Date.now()) {
+      if (range.min !== null && range.max !== null && range.min > range.max) {
+        return { classification: "invalid" };
+      }
+      const current = rangeValueForStation(station, now);
+      if (!current) {
+        return { classification: "missing" };
+      }
+      const { value } = current.point;
+      let classification = "in";
+      if (current.stale) {
+        classification = "stale";
+      } else if (range.min !== null && value < range.min) {
+        classification = "below";
+      } else if (range.max !== null && value > range.max) {
+        classification = "above";
+      }
+      return { ...current, classification };
+    }
+
+    function describeObservedStation(gauge) {
+      const id = gauge.key ?? gauge.id;
+      const name = gauge.name || "Unnamed station";
+      const identity = id == null ? name : `${name} (station ${id})`;
+      const distance = Number.isFinite(gauge.distanceKm)
+        ? `${gauge.distanceKm.toFixed(1)} km in a straight line from the selected Hydronu point`
+        : "Distance from the selected Hydronu point unavailable";
+      return `SMHI gauge: ${identity} · ${distance}`;
+    }
+
+    function describeRangeStatus(status, observedStation) {
+      const { classification, point, source } = status;
+      if (classification === "invalid") {
+        return "Invalid range: minimum exceeds maximum. Edit the preferred range.";
+      }
+      if (classification === "missing") {
+        return "Range status unavailable · no flow data";
+      }
+      const label = { in: "In range", below: "Below range", above: "Above range", stale: "Range status unavailable (data over 48 hours old)" }[classification];
+      const time = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium", timeStyle: "short"
+      }).format(point.time);
+      const sourceLabel = source === OBSERVED_FLOW_SOURCE && observedStation
+        ? `${source} at ${observedStation.name || "the listed gauge"}`
+        : source;
+      return `${label} · ${sourceLabel} · ${formatFlow(point.value)} m3/s · ${time} (local time)`;
+    }
+
+    function element(tag, className = "", text = "") {
+      const node = document.createElement(tag);
+      if (className) {
+        node.className = className;
+      }
+      node.textContent = text;
+      return node;
+    }
+
+    function colorDot(color) {
+      const dot = element("span", "color-dot");
+      dot.style.background = color;
+      return dot;
     }
 
     function normalizeFavorite(favorite) {
@@ -1256,20 +1311,16 @@
       if (!subid) {
         return null;
       }
-      const hasSavedRangeFlag = favorite.hasPreferredRange === true;
-      const hasLegacyRange = favorite.hasPreferredRange === undefined
-        && (favorite.preferredMin !== undefined && favorite.preferredMin !== null && favorite.preferredMin !== ""
-          || favorite.preferredMax !== undefined && favorite.preferredMax !== null && favorite.preferredMax !== "");
-      const looksLikePollutedEmptyRange = Number(favorite.preferredMin) === 0
-        && Number(favorite.preferredMax) === 0;
-      const hasPreferredRange = !looksLikePollutedEmptyRange
-        && (hasSavedRangeFlag || hasLegacyRange);
+      const min = parseOptionalFlow(favorite.preferredMin);
+      const max = parseOptionalFlow(favorite.preferredMax);
+      const hasBounds = Number.isFinite(min) || Number.isFinite(max);
+      const hasPreferredRange = hasBounds && favorite.hasPreferredRange !== false;
       return {
         subid,
         label: favorite.label || `Station ${subid}`,
         customName: favorite.customName || "",
-        preferredMin: hasPreferredRange && Number.isFinite(Number(favorite.preferredMin)) ? Number(favorite.preferredMin) : null,
-        preferredMax: hasPreferredRange && Number.isFinite(Number(favorite.preferredMax)) ? Number(favorite.preferredMax) : null,
+        preferredMin: hasPreferredRange && Number.isFinite(min) ? min : null,
+        preferredMax: hasPreferredRange && Number.isFinite(max) ? max : null,
         hasPreferredRange,
         addedAt: favorite.addedAt || new Date().toISOString()
       };
@@ -1532,16 +1583,15 @@
       if (!favorite) {
         return;
       }
-      let min = parseOptionalFlow(minValue);
-      let max = parseOptionalFlow(maxValue);
+      const min = parseOptionalFlow(minValue);
+      const max = parseOptionalFlow(maxValue);
       if (Number.isNaN(min) || Number.isNaN(max)) {
         setStatus("Range needs numbers", "error");
         return;
       }
       if (Number.isFinite(min) && Number.isFinite(max) && min > max) {
-        const originalMin = min;
-        min = max;
-        max = originalMin;
+        setStatus("Minimum flow must be less than or equal to maximum flow", "error");
+        return;
       }
       favorite.preferredMin = Number.isFinite(min) ? min : null;
       favorite.preferredMax = Number.isFinite(max) ? max : null;
@@ -1591,10 +1641,10 @@
     }
 
     function renderFavorites() {
-      els.favorites.innerHTML = "";
+      els.favorites.replaceChildren();
 
       if (state.favorites.length === 0) {
-        els.favorites.innerHTML = '<div class="empty">No favorites saved.</div>';
+        els.favorites.append(element("div", "empty", "No favorites saved."));
         return;
       }
 
@@ -1602,7 +1652,8 @@
         const station = state.stations.get(favorite.subid);
         const item = document.createElement("article");
         const range = preferredRangeFor(favorite.subid);
-        const inPreferredRange = station ? isInPreferredRange(station) : false;
+        const rangeStatus = station && range ? preferredRangeStatus(station, range) : null;
+        const inPreferredRange = rangeStatus?.classification === "in";
         item.className = `favorite${inPreferredRange ? " in-range" : ""}`;
 
         const checkbox = document.createElement("input");
@@ -1636,7 +1687,7 @@
         const meta = document.createElement("div");
         meta.className = "favorite-meta";
         if (station && station.observedStation) {
-          meta.textContent = `${station.observedStation.name} · ${station.observedStation.distanceKm.toFixed(1)} km`;
+          meta.textContent = describeObservedStation(station.observedStation);
         } else if (station && station.error) {
           meta.textContent = station.error;
         } else {
@@ -1648,13 +1699,16 @@
           rangeMeta.className = "favorite-meta";
           rangeMeta.textContent = formatPreferredRange(range);
           main.appendChild(rangeMeta);
+          if (rangeStatus) {
+            main.append(element("div", "favorite-meta", describeRangeStatus(rangeStatus, station.observedStation)));
+          }
         }
 
         const rename = document.createElement("button");
         rename.type = "button";
         rename.className = "btn secondary icon";
         rename.title = "Rename";
-        rename.innerHTML = "&#9998;";
+        rename.textContent = "✎";
         rename.addEventListener("click", () => {
           state.renaming = favorite.subid;
           state.editingRange = null;
@@ -1665,7 +1719,7 @@
         rangeButton.type = "button";
         rangeButton.className = "btn secondary icon";
         rangeButton.title = "Preferred range";
-        rangeButton.innerHTML = "&#8596;";
+        rangeButton.textContent = "↔";
         rangeButton.addEventListener("click", () => {
           state.editingRange = favorite.subid;
           state.renaming = null;
@@ -1676,7 +1730,7 @@
         remove.type = "button";
         remove.className = "btn secondary icon";
         remove.title = "Remove";
-        remove.innerHTML = "&times;";
+        remove.textContent = "×";
         remove.addEventListener("click", () => removeFavorite(favorite.subid).catch(handleError));
 
         item.append(checkbox, main, rename, rangeButton, remove);
@@ -1693,13 +1747,13 @@
           save.type = "submit";
           save.className = "btn icon";
           save.title = "Save name";
-          save.innerHTML = "&#10003;";
+          save.textContent = "✓";
 
           const cancel = document.createElement("button");
           cancel.type = "button";
           cancel.className = "btn secondary icon";
           cancel.title = "Cancel";
-          cancel.innerHTML = "&times;";
+          cancel.textContent = "×";
           cancel.addEventListener("click", () => {
             state.renaming = null;
             renderFavorites();
@@ -1736,13 +1790,13 @@
           save.type = "submit";
           save.className = "btn icon";
           save.title = "Save range";
-          save.innerHTML = "&#10003;";
+          save.textContent = "✓";
 
           const cancel = document.createElement("button");
           cancel.type = "button";
           cancel.className = "btn secondary icon";
           cancel.title = "Cancel";
-          cancel.innerHTML = "&times;";
+          cancel.textContent = "×";
           cancel.addEventListener("click", () => {
             state.editingRange = null;
             renderFavorites();
@@ -1795,10 +1849,10 @@
 
     function renderLegend() {
       const stations = selectedStations();
-      els.legend.innerHTML = "";
+      els.legend.replaceChildren();
       stations.forEach((station) => {
-        const entry = document.createElement("span");
-        entry.innerHTML = `<span class="color-dot" style="background:${stationColor(station.subid)}"></span>${escapeHtml(displayNameFor(station.subid, station.label))}`;
+        const entry = element("span");
+        entry.append(colorDot(stationColor(station.subid)), document.createTextNode(displayNameFor(station.subid, station.label)));
         els.legend.appendChild(entry);
       });
     }
@@ -2127,7 +2181,7 @@
 
     function renderDetails() {
       const stations = selectedStations();
-      els.details.innerHTML = "";
+      els.details.replaceChildren();
 
       if (!stations.length) {
         const empty = document.createElement("div");
@@ -2145,48 +2199,40 @@
         const observed = station.latestObserved;
         const forecastToday = forecastTodayFor(station);
         const range = preferredRangeFor(station.subid);
-        const inPreferredRange = isInPreferredRange(station);
+        const rangeStatus = range ? preferredRangeStatus(station, range) : null;
+        const inPreferredRange = rangeStatus?.classification === "in";
         card.className = `detail-card${inPreferredRange ? " in-range" : ""}`;
-        const distance = station.observedStation && Number.isFinite(station.observedStation.distanceKm)
-          ? `${station.observedStation.distanceKm.toFixed(1)} km`
-          : "--";
-        const warning = station.observedStation && station.observedStation.distanceKm > 35
-          ? `<div class="warning">Observed gauge is ${distance} from the Hydronu point.</div>`
-          : "";
+        const heading = element("h3");
+        heading.append(colorDot(stationColor(station.subid)), document.createTextNode(displayNameFor(station.subid, station.label)));
+        const badges = element("div", "card-badges");
+        if (inPreferredRange) {
+          badges.append(element("span", "range-badge", "In range"));
+        }
+        badges.append(element("span", "badge", `ID ${station.subid}`));
+        const header = element("header");
+        header.append(heading, badges);
 
-        card.innerHTML = `
-          <header>
-            <h3><span class="color-dot" style="background:${stationColor(station.subid)}"></span>${escapeHtml(displayNameFor(station.subid, station.label))}</h3>
-            <div class="card-badges">
-              ${inPreferredRange ? '<span class="range-badge">In range</span>' : ""}
-              <span class="badge">ID ${station.subid}</span>
-            </div>
-          </header>
-          <div class="facts">
-            <div class="fact">
-              <span>Forecast today</span>
-              <strong>${forecastToday ? `${formatFlow(forecastToday.value)} m3/s` : "--"}</strong>
-            </div>
-            <div class="fact">
-              <span>Forecast end</span>
-              <strong>${forecastEnd ? `${formatFlow(forecastEnd.value)} m3/s` : "--"}</strong>
-            </div>
-            <div class="fact">
-              <span>Change</span>
-              <strong>${Number.isFinite(change) ? `${change >= 0 ? "+" : ""}${formatFlow(change)} m3/s` : "--"}</strong>
-            </div>
-            <div class="fact">
-              <span>Normal</span>
-              <strong>${Number.isFinite(station.normalFlow) ? `${formatFlow(station.normalFlow)} m3/s` : "--"}</strong>
-            </div>
-          </div>
-          <div class="metric-note">
-            ${station.observedStation ? `${station.observedStation.name}, ${distance}` : "No observed station matched"}
-            ${observed ? ` · ${formatDate(observed.time, true)}` : ""}
-          </div>
-          ${range ? `<div class="metric-note">${formatPreferredRange(range)}</div>` : ""}
-          ${warning}
-        `;
+        const facts = element("div", "facts");
+        for (const [label, value, prefix] of [
+          ["Forecast today", forecastToday?.value, ""],
+          ["Forecast end", forecastEnd?.value, ""],
+          ["Change", change, change >= 0 ? "+" : ""],
+          ["Normal", station.normalFlow, ""]
+        ]) {
+          const fact = element("div", "fact");
+          fact.append(element("span", "", label),
+            element("strong", "", Number.isFinite(value) ? `${prefix}${formatFlow(value)} m3/s` : "--"));
+          facts.append(fact);
+        }
+        const gauge = station.observedStation
+          ? describeObservedStation(station.observedStation)
+          : "No observed station matched";
+        card.append(header, facts, element("div", "metric-note",
+          observed ? `${gauge} · ${formatDate(observed.time, true)}` : gauge));
+        if (range) {
+          card.append(element("div", "metric-note", formatPreferredRange(range)),
+            element("div", "metric-note", describeRangeStatus(rangeStatus, station.observedStation)));
+        }
         els.details.appendChild(card);
       });
     }
@@ -2251,18 +2297,15 @@
       state.cursorTargets = targets;
       const rows = targets.map((target) => {
         const station = target.item.station;
-        const name = displayNameFor(station.subid, station.label);
         const source = target.item.type === "forecast" ? "Forecast" : "Model history";
-        return `
-          <div class="tooltip-row">
-            <span class="color-dot" style="background:${target.item.color}"></span>
-            <span class="tooltip-row-label">${escapeHtml(name)}<small>${source}</small></span>
-            <strong>${formatFlow(target.point.value)} m3/s</strong>
-          </div>
-        `;
-      }).join("");
+        const label = element("span", "tooltip-row-label", displayNameFor(station.subid, station.label));
+        label.append(element("small", "", source));
+        const row = element("div", "tooltip-row");
+        row.append(colorDot(target.item.color), label, element("strong", "", `${formatFlow(target.point.value)} m3/s`));
+        return row;
+      });
 
-      els.tooltip.innerHTML = `<strong>${formatDate(time, true)}</strong>${rows}`;
+      els.tooltip.replaceChildren(element("strong", "", formatDate(time, true)), ...rows);
       els.tooltip.style.display = "block";
       const { domain, plot } = geometry;
       const x = plot.left + ((time - domain.x0) / Math.max(domain.x1 - domain.x0, 1)) * (plot.right - plot.left);
@@ -2350,11 +2393,11 @@
         queueChartRender();
       }
 
-      els.tooltip.innerHTML = `
-        <strong>${nearest.item.label}</strong>
-        <div>${formatDate(nearest.point.time, true)}</div>
-        <div>${formatFlow(nearest.point.value)} m3/s</div>
-      `;
+      els.tooltip.replaceChildren(
+        element("strong", "", nearest.item.label),
+        element("div", "", formatDate(nearest.point.time, true)),
+        element("div", "", `${formatFlow(nearest.point.value)} m3/s`)
+      );
       els.tooltip.style.display = "block";
       positionTooltip(pointer.x, pointer.y);
     }
@@ -2432,7 +2475,7 @@
     let searchTimer = null;
     async function updateSuggestions() {
       const query = sanitizeId(els.stationInput.value);
-      els.suggestions.innerHTML = "";
+      els.suggestions.replaceChildren();
       els.suggestions.classList.remove("visible");
 
       if (!query) {
@@ -2449,7 +2492,7 @@
         suggestions.slice(0, 8).forEach((suggestion) => {
           const button = document.createElement("button");
           button.type = "button";
-          button.innerHTML = `<span>${suggestion.value}</span><span class="favorite-meta">Hydronu</span>`;
+          button.append(element("span", "", String(suggestion.value)), element("span", "favorite-meta", "Hydronu"));
           button.addEventListener("click", () => {
             els.stationInput.value = sanitizeId(suggestion.data || suggestion.value);
             els.suggestions.classList.remove("visible");

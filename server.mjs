@@ -1,3 +1,4 @@
+import { flowNumber, normalizeModelSeries, normalizeObservedSeries } from "./flow-data.mjs";
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -91,18 +92,6 @@ function cleanSubid(value) {
     throw new Error("Station id must be an integer");
   }
   return subid;
-}
-
-function normalizeSeries(data) {
-  if (!Array.isArray(data)) {
-    return [];
-  }
-  return data
-    .map((entry) => ({
-      time: Number(entry[0]),
-      value: Number(entry[1])
-    }))
-    .filter((entry) => Number.isFinite(entry.time) && Number.isFinite(entry.value));
 }
 
 function last(array) {
@@ -232,13 +221,10 @@ async function fetchLatestObserved(stationKey) {
   for (const url of attempts) {
     try {
       const payload = await fetchJson(url);
-      const values = (payload.value || [])
-        .map((entry) => ({
-          time: Number(entry.date),
-          value: Number(entry.value),
-          quality: entry.quality || ""
-        }))
-        .filter((entry) => Number.isFinite(entry.time) && Number.isFinite(entry.value));
+      const values = normalizeObservedSeries(payload.value);
+      if (!values.length) {
+        continue;
+      }
 
       return {
         parameter: payload.parameter || null,
@@ -269,8 +255,8 @@ async function getStationPayload(subid) {
   const observedStation = position ? await findNearestObservedStation(position) : null;
   const observed = observedStation ? await fetchLatestObserved(observedStation.key) : null;
 
-  const modelHistory = normalizeSeries(chart.coutHindcast && chart.coutHindcast.data);
-  const forecast = normalizeSeries(chart.coutForecast && chart.coutForecast.data);
+  const modelHistory = normalizeModelSeries(chart.coutHindcast && chart.coutHindcast.data);
+  const forecast = normalizeModelSeries(chart.coutForecast && chart.coutForecast.data);
   const latestObserved = observed && observed.latest ? observed.latest : null;
 
   return {
@@ -280,7 +266,7 @@ async function getStationPayload(subid) {
     position,
     upstreamArea: Number(hydronu.upstreamArea) || null,
     subbasinArea: Number(hydronu.subbasinArea) || null,
-    normalFlow: Number(hydronu.maxNormalQ || chart.mq || (hydroStation && hydroStation.normalQ)),
+    normalFlow: flowNumber(hydronu.maxNormalQ) ?? flowNumber(chart.mq) ?? flowNumber(hydroStation?.normalQ),
     modelHistory,
     forecast,
     latestModel: last(modelHistory) || forecast[0] || null,

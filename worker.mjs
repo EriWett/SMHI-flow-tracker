@@ -1,3 +1,4 @@
+import { flowNumber, normalizeModelSeries, normalizeObservedSeries } from "./flow-data.mjs";
 const HYDRONU_BASE = "https://vattenwebb.smhi.se/hydronu";
 const HYDROOBS_BASE = "https://opendata-download-hydroobs.smhi.se/api/version/1.0";
 const CLIENT_FAVORITES_COOKIE = "smhi_flow_tracker_server_favorites";
@@ -112,18 +113,6 @@ async function fetchJsonCached(url, ttlSeconds, ctx) {
   });
   ctx.waitUntil(cache.put(cacheKey, cacheResponse.clone()));
   return JSON.parse(text);
-}
-
-function normalizeSeries(data) {
-  if (!Array.isArray(data)) {
-    return [];
-  }
-  return data
-    .map((entry) => ({
-      time: Number(entry[0]),
-      value: Number(entry[1])
-    }))
-    .filter((entry) => Number.isFinite(entry.time) && Number.isFinite(entry.value));
 }
 
 function last(array) {
@@ -253,13 +242,10 @@ async function fetchLatestObserved(stationKey, ctx) {
   for (const url of attempts) {
     try {
       const payload = await fetchJsonCached(url, CACHE_SECONDS.observedValues, ctx);
-      const values = (payload.value || [])
-        .map((entry) => ({
-          time: Number(entry.date),
-          value: Number(entry.value),
-          quality: entry.quality || ""
-        }))
-        .filter((entry) => Number.isFinite(entry.time) && Number.isFinite(entry.value));
+      const values = normalizeObservedSeries(payload.value);
+      if (!values.length) {
+        continue;
+      }
 
       return {
         parameter: payload.parameter || null,
@@ -294,8 +280,8 @@ async function getStationPayload(subid, ctx) {
   const observedStation = position ? await findNearestObservedStation(position, ctx) : null;
   const observed = observedStation ? await fetchLatestObserved(observedStation.key, ctx) : null;
 
-  const modelHistory = normalizeSeries(chart.coutHindcast && chart.coutHindcast.data);
-  const forecast = normalizeSeries(chart.coutForecast && chart.coutForecast.data);
+  const modelHistory = normalizeModelSeries(chart.coutHindcast && chart.coutHindcast.data);
+  const forecast = normalizeModelSeries(chart.coutForecast && chart.coutForecast.data);
   const latestObserved = observed && observed.latest ? observed.latest : null;
 
   return {
@@ -305,7 +291,7 @@ async function getStationPayload(subid, ctx) {
     position,
     upstreamArea: Number(hydronu.upstreamArea) || null,
     subbasinArea: Number(hydronu.subbasinArea) || null,
-    normalFlow: Number(hydronu.maxNormalQ || chart.mq || (hydroStation && hydroStation.normalQ)),
+    normalFlow: flowNumber(hydronu.maxNormalQ) ?? flowNumber(chart.mq) ?? flowNumber(hydroStation?.normalQ),
     modelHistory,
     forecast,
     latestModel: last(modelHistory) || forecast[0] || null,
