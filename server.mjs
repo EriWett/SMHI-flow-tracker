@@ -252,7 +252,15 @@ async function getStationPayload(subid) {
   const hydroStation = hydronu.stations && (hydronu.stations[stationId] || hydronu.stations[subid]);
   const sweref = hydroStation && Array.isArray(hydroStation.pos) ? hydroStation.pos : hydronu.poiCenter;
   const position = Array.isArray(sweref) ? sweref99tmToWgs84(Number(sweref[0]), Number(sweref[1])) : null;
-  const observedStation = position ? await findNearestObservedStation(position) : null;
+  let observedStation = null;
+  let observationLookupFailed = false;
+  if (position) {
+    try {
+      observedStation = await findNearestObservedStation(position);
+    } catch {
+      observationLookupFailed = true;
+    }
+  }
   const observed = observedStation ? await fetchLatestObserved(observedStation.key) : null;
 
   const modelHistory = normalizeModelSeries(chart.coutHindcast && chart.coutHindcast.data);
@@ -271,6 +279,7 @@ async function getStationPayload(subid) {
     forecast,
     latestModel: last(modelHistory) || forecast[0] || null,
     observedStation,
+    observationLookupFailed,
     observedParameter: observed && observed.parameter ? observed.parameter : null,
     observedSeries: observed ? observed.values : [],
     latestObserved
