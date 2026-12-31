@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import worker from "../worker.mjs";
 import { normalizeModelSeries, normalizeObservedSeries } from "../flow-data.mjs";
 
 const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
@@ -109,6 +110,7 @@ test("a distant SMHI gauge remains visible and can still supply the range status
   for (const mount of [app.els.favorites, app.els.details]) {
     const text = descendants(mount).map((node) => node.textContent).join(" ");
     assert.match(text, /SMHI gauge: Test gauge \(station 456\) · 60\.3 km in a straight line from the selected Hydronu point/);
+    assert.match(text, /SMHI quality code: G/);
     assert.match(text, /In range · SMHI observed flow at Test gauge/);
   }
 });
@@ -171,6 +173,23 @@ test("missing and stale observations fall back to today's forecast, then genuine
   }
   assert.equal(classify({ modelHistory }).source, "Hydronu model history");
   assert.equal(classify({ latestModel: forecast[0] }).classification, "missing");
+});
+
+test("a gauge directory outage still returns the Hydronu forecast", async t => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: {
+    default: { match: async () => undefined, put: async () => {} }
+  } });
+  t.after(() => descriptor ? Object.defineProperty(globalThis, "caches", descriptor) : delete globalThis.caches);
+  t.mock.method(globalThis, "fetch", async url => String(url).includes("/data/point")
+    ? Response.json({ poiCenter: [500000, 6600000], chartData: { coutForecast: { data: [[now, 0]] } } })
+    : new Response(null, {status: 503}));
+  const response = await worker.fetch(new Request("https://tracker.test/api/station/123"), {}, { waitUntil() {} });
+  assert.equal(response.status, 200);
+  const station = await response.json();
+  assert.equal(station.observationLookupFailed, true);
+  assert.equal(station.latestObserved, null);
+  assert.deepEqual(station.forecast, [{ time: now, value: 0 }]);
 });
 
 test("upstream normalization drops blanks and sorts observations while preserving zero", () => {

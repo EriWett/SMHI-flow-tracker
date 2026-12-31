@@ -26,6 +26,6 @@ export function normalizeObservedSeries(data) {
   return normalizePoints(data, (entry) => ({
     time: flowNumber(entry?.date),
     value: flowNumber(entry?.value),
-    quality: entry?.quality || ""
+    quality: entry?.quality ?? ""
   }));
 }

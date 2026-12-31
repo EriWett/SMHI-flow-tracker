@@ -1273,6 +1273,16 @@
       return `SMHI gauge: ${identity} · ${distance}`;
     }
 
+    function observationSummary(station) {
+      if (station.observationLookupFailed) return "SMHI gauge directory unavailable";
+      if (!station.observedStation) return "No observed station matched";
+      const gauge = describeObservedStation(station.observedStation);
+      const point = station.latestObserved;
+      if (!point) return gauge + " · No observation available";
+      const quality = point.quality == null || point.quality === "" ? "not supplied" : point.quality;
+      return `${gauge} · ${formatFlow(point.value)} m3/s · ${formatDate(point.time, true)} · SMHI quality code: ${quality}`;
+    }
+
     function describeRangeStatus(status, observedStation) {
       const { classification, point, source } = status;
       if (classification === "invalid") {
@@ -1686,8 +1696,8 @@
         }
         const meta = document.createElement("div");
         meta.className = "favorite-meta";
-        if (station && station.observedStation) {
-          meta.textContent = describeObservedStation(station.observedStation);
+        if (station && !station.error) {
+          meta.textContent = observationSummary(station);
         } else if (station && station.error) {
           meta.textContent = station.error;
         } else {
@@ -2196,7 +2206,6 @@
         const forecastStart = station.forecast[0];
         const forecastEnd = station.forecast[station.forecast.length - 1];
         const change = forecastStart && forecastEnd ? forecastEnd.value - forecastStart.value : null;
-        const observed = station.latestObserved;
         const forecastToday = forecastTodayFor(station);
         const range = preferredRangeFor(station.subid);
         const rangeStatus = range ? preferredRangeStatus(station, range) : null;
@@ -2224,11 +2233,7 @@
             element("strong", "", Number.isFinite(value) ? `${prefix}${formatFlow(value)} m3/s` : "--"));
           facts.append(fact);
         }
-        const gauge = station.observedStation
-          ? describeObservedStation(station.observedStation)
-          : "No observed station matched";
-        card.append(header, facts, element("div", "metric-note",
-          observed ? `${gauge} · ${formatDate(observed.time, true)}` : gauge));
+        card.append(header, facts, element("div", "metric-note", observationSummary(station)));
         if (range) {
           card.append(element("div", "metric-note", formatPreferredRange(range)),
             element("div", "metric-note", describeRangeStatus(rangeStatus, station.observedStation)));
